@@ -209,6 +209,29 @@ fn join_board(source: JoinSource, expected: Option<&str>, profile: Option<&str>)
         JoinSource::File(path) => (neochat::invite_file::InviteFile::read(&path)?, Some(path), false),
         JoinSource::Link(invite) => (invite, None, false),
         JoinSource::Password { endpoint, project, password } => {
+            // Reuse only a verified personal credential for this exact host and board.
+            if let Some(dir) = crate::preferences_path().map(|p| p.with_file_name("invites")) {
+                let mut saved = false;
+                let mut matched = None;
+                if dir.try_exists().map_err(|_| "Cannot check saved memberships.")? {
+                    for file in std::fs::read_dir(&dir).map_err(|_| "Cannot check saved memberships.")? {
+                        let path = file.map_err(|_| "Cannot check saved membership.")?.path();
+                        if !path.extension().is_some_and(|e| e == "neochat") { continue; }
+                        let Ok(held) = neochat::invite_file::InviteFile::read(&path) else { continue; };
+                        if held.project.as_deref()!=Some(project.as_str()) || held.endpoint!=endpoint || held.expires_at!=i64::MAX as u64 { continue; }
+                        saved = true;
+                        let client = Client::new(&held.endpoint, &held.token, profile).map_err(|_| "Cannot verify saved membership.")?.with_sender("desktop");
+                        if client.membership().is_ok_and(|m| m.personal==Some(true)) {
+                            if matched.is_some() { return Err("Multiple memberships found. Open the original saved board instead.".into()); }
+                            matched = Some((held,path,client));
+                        }
+                    }
+                }
+                if let Some((invite,path,client)) = matched {
+                    return finish_join(JoinCredential { invite, path:Some(path), personal:true },client,expected,profile,Some(&dir));
+                }
+                if saved { return Err("Cannot verify your saved membership. Reconnect or ask the host to restore your original member ID. No new member was created.".into()); }
+            }
             let invite = neochat::client::join_with_password(&endpoint, &project, &password.0)
                 .map_err(|_| "Could not join. Check the server address, board slug and password.")?;
             if invite.project.as_deref() != Some(&project) || neochat::invite_file::https_endpoint(&invite.endpoint)? != endpoint {

@@ -47,6 +47,7 @@ pub(super) fn routes() -> Router<Board> {
     Router::new()
         .route("/v1/admin/init-board", post(init))
         .route("/v1/admin/board-password", post(set))
+        .route("/v1/admin/password-members", post(recover))
         .route("/v1/join/password", post(join))
 }
 
@@ -104,6 +105,59 @@ async fn set(State(board): State<Board>, request: Request) -> Result<StatusCode>
         board.set_password(setting)
     }).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recovery { project: String, original: Option<String>, replacement: Option<String> }
+
+async fn recover(State(board): State<Board>, request: Request) -> Result<impl IntoResponse> {
+    if digest(&bearer(request.headers())?) != board.admin_hash { return Err(unauthorized()); }
+    let input: Recovery = body(request).await?;
+    let result = blocking(move || board.recover_member(input)).await?;
+    Ok(([("cache-control", "no-store")], Json(result)))
+}
+
+impl Board {
+    fn recover_member(&self, input: Recovery) -> Result<serde_json::Value> {
+        let Recovery { project, original, replacement } = input;
+        if !crate::valid_project(&project) { return Err(invalid("invalid project")); }
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        if !project_exists(&tx, &project)? { return Err(invalid("unknown board")); }
+        let scope = serde_json::to_string(&[format!("{project}/*")])?;
+        let at = now();
+        // Legacy password joins lack a source marker. Only an admin can confirm individual IDs.
+        let members = tx.prepare("SELECT c.id,c.actor,n.name,c.expires FROM credentials c
+            LEFT JOIN actor_display_names n ON n.credential=c.id
+            WHERE c.channels=?1 AND c.revoked=0 AND c.expires IS NOT NULL
+            AND c.actor GLOB 'guest-*' AND length(c.actor)=22 AND substr(c.actor,7) NOT GLOB '*[^0-9a-f]*'
+            AND c.hash NOT LIKE 'restricted:%'
+            AND c.id NOT IN (SELECT credential FROM shared_invites)
+            AND c.id NOT IN (SELECT credential FROM invite_members)
+            AND c.id NOT IN (SELECT credential FROM credential_grants) ORDER BY c.id")?
+            .query_map([scope], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,u64>(3)?)))?
+            .collect::<std::result::Result<Vec<_>,_>>()?;
+        let Some(actor) = original else {
+            if replacement.is_some() { return Err(invalid("missing original actor")); }
+            return Ok(serde_json::Value::Array(members.iter().map(|(_,actor,name,expiry)|
+                serde_json::json!({"actor":actor,"name":name,"expired":*expiry<=at,"expires":expiry})).collect()));
+        };
+        let &(id,_,_,expiry) = members.iter().find(|m| m.1==actor).ok_or_else(|| invalid("original member unavailable"))?;
+        if expiry>at { return Err(conflict("original membership is still active")); }
+        if let Some(ref new_actor) = replacement {
+            let &(new_id,_,_,_) = members.iter().find(|m| m.1==*new_actor && m.0>id && m.3>at)
+                .ok_or_else(|| invalid("expected newer active password member on the same board"))?;
+            // Move only the verified replacement login. Both actor records remain for history.
+            let hash: String = tx.query_row("SELECT hash FROM credentials WHERE id=?1",[new_id],|r| r.get(0))?;
+            tx.execute("UPDATE credentials SET revoked=1,hash=?1 WHERE id=?2",params![digest(&random_token()),new_id])?;
+            tx.execute("UPDATE credentials SET hash=?1 WHERE id=?2",params![hash,id])?;
+        }
+        tx.execute("INSERT OR IGNORE INTO password_members(credential) VALUES (?1)",[id])?;
+        tx.execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![at+MEMBER_LIFETIME,id])?;
+        tx.commit()?;
+        Ok(serde_json::json!({"restored":actor,"retired":replacement}))
+    }
 }
 
 async fn join(State(board): State<Board>, request: Request) -> Result<impl IntoResponse> {
@@ -212,6 +266,38 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_legacy_member_and_rebind_only_a_verified_same_board_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = random_token();
+        let board = Board::open(dir.path().join("test.db"), &host, &random_token()).unwrap();
+        let attempt = |name: &str| Attempt { project:name.into(), password:"test-only-password".into() };
+        for name in ["team","outside"] { board.init_board(attempt(name)).unwrap(); }
+        let old = board.password_join(attempt("team")).unwrap();
+        let new = board.password_join(attempt("team")).unwrap();
+        let outside = board.password_join(attempt("outside")).unwrap();
+        let id = board.action(&host,None,None,Action::Post { channel:"team/general".into(),text:"original card".into(),labels:Default::default(),task:true,needs:vec![],assignee:Some(old.actor.clone()) }).unwrap().id.unwrap();
+        let restore = |replacement| board.recover_member(Recovery {project:"team".into(),original:Some(old.actor.clone()),replacement});
+        let expire = || board.lock().unwrap().execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![now()-1,old.id]).unwrap();
+        assert!(restore(None).is_err());
+        board.lock().unwrap().execute("DELETE FROM password_members",[]).unwrap();
+        expire();
+        assert!(restore(Some(outside.actor)).is_err());
+        assert!(board.snapshot(&old.token).is_err());
+        restore(None).unwrap();
+        board.snapshot(&old.token).unwrap();
+        expire();
+        restore(Some(new.actor.clone())).unwrap();
+        assert!(board.snapshot(&old.token).is_err());
+        board.action(&new.token,None,None,Action::Claim {id,lease_secs:60}).unwrap();
+        let db = board.lock().unwrap();
+        assert_eq!(Board::identity(&db,&new.token,None).unwrap().actor,old.actor);
+        db.execute("UPDATE credentials SET revoked=1 WHERE id=?1",[old.id]).unwrap();
+        drop(db);
+        expire();
+        assert!(restore(None).is_err());
+    }
 
     #[test]
     fn password_members_renew_on_use_but_not_after_expiry() {

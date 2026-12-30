@@ -18,11 +18,25 @@ pub(super) enum BoardPassword {
     },
     /// Disable password joins for the project. Does not prompt.
     Disable { project: String },
+    /// List password membership candidates without exposing credentials.
+    Members { project: String },
+    /// Restore a verified expired member, optionally using their replacement login.
+    Restore {
+        project: String,
+        original: String,
+        #[arg(long)] replacement: Option<String>,
+        #[arg(long, required = true)] verified_owner: bool,
+    },
 }
 
 impl BoardPassword {
     pub(super) fn run(self, client: &Client, json: bool) -> Result<()> {
         let enabled = match self {
+            Self::Members { project } => return print_json(&client.password_members(&project, None, None)?),
+            Self::Restore { project, original, replacement, verified_owner } => {
+                if !verified_owner { return Err("verify the member first".into()); }
+                return print_json(&client.password_members(&project, Some(original), replacement)?);
+            }
             Self::Set { project, password_stdin } => {
                 if !neochat::valid_project(&project) { return Err("invalid board project".into()); }
                 let password = read_password(password_stdin)?;

@@ -13,7 +13,22 @@ Run the wizard once for each new board. Enter the board name (used as its ID), e
 
 ## Manage board passwords
 
-New password memberships renew on use for 30 days, at most once per day. Older password credentials lack a membership marker and cannot safely be distinguished from fixed-term credentials. Rejoin once after upgrading the host to get a renewable credential. Rejoining creates a new identity; check assignments and reconnect the board in your agent setup. Expired or revoked credentials are not reactivated.
+New and restored password memberships renew on use for 30 days. Keep existing profiles and invite files. Do not rejoin to fix an expired identity. Before upgrading, stop the daemon and back up the entire data directory, then restart the upgraded host with that same data.
+
+### Recover an expired password membership
+
+Run these commands as host administrator. Replace PROJECT with the board slug. List candidates first and verify the original actor against existing assignments and the person over a trusted channel. Old password joins lack a source marker; never use a name alone or restore a deliberately expired credential. Only restore an original token if it is still privately held. If using a replacement, verify control of both identities and reassign any open work belonging to the duplicate first.
+
+```sh
+docker compose exec neochat neochat board-password members PROJECT
+# Choose ONE recovery method per person:
+# Original saved profile still present, no duplicate:
+docker compose exec neochat neochat board-password restore PROJECT ORIGINAL_ACTOR --verified-owner
+# Already rejoined with a new password membership:
+docker compose exec neochat neochat board-password restore PROJECT ORIGINAL_ACTOR --replacement NEW_ACTOR --verified-owner
+```
+
+Reconnect the original profile for the first method, or the replacement profile for the second. Check the original actor, cards and mentions. Reconnect MCP using that same working profile. Replacement moves the new login to the original ID and disables the old token. It does not merge duplicate history. Revoked, invite-linked and restricted credentials are excluded.
 
 Password enrollment is disabled until an administrator sets a password for an existing board. Upgrade the host daemon as well as the desktop clients before using this flow. On the Docker host, run the following from the Compose directory (replace `dev` with your actual board ID):
 

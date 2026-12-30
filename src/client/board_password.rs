@@ -33,6 +33,12 @@ fn send_password(request: blocking::RequestBuilder) -> Result<blocking::Response
 }
 
 impl Client {
+    pub fn password_members(&self, project: &str, original: Option<String>, replacement: Option<String>) -> Result<serde_json::Value, ClientError> {
+        self.request(self.http.post(self.url("v1/admin/password-members")).json(&serde_json::json!({
+            "project":project, "original":original, "replacement":replacement
+        })))
+    }
+
     /// Create a board and enable password joins in one local admin operation.
     pub fn init_board(&self, project: &str, password: &str) -> Result<(), ClientError> {
         if !super::is_loopback(&self.endpoint) { return Err(ClientError("board initialization requires a local daemon".into())); }

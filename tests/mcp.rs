@@ -93,6 +93,59 @@ fn daemon(dir: &std::path::Path) -> (Process, Discovery) {
 }
 
 #[test]
+fn recovery_tools_require_a_current_board_specific_host_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_daemon, d) = daemon(tmp.path());
+    let admin = Client::discover_admin(Some(tmp.path())).unwrap();
+    admin.init_board("team", "test-only-password").unwrap();
+    let invite = |actor: &str| admin.invite(&InviteRequest {
+        actor: actor.into(), channels: vec!["team/*".into()], expires_at: None,
+    }).unwrap();
+    let alice = invite("alice");
+    let bob = invite("bob");
+    let client = Client::new(&d.url, &alice.token, None).unwrap();
+    let mut a = Peer::new(&d.url, &alice.token, "alice");
+    let mut b = Peer::new(&d.url, &bob.token, "bob");
+    let count = |p: &mut Peer| p.rpc("tools/list",json!({}))["result"]["tools"].as_array().unwrap()
+        .iter().filter(|tool| tool["name"].as_str().unwrap().starts_with("recovery_")).count();
+    assert_eq!(count(&mut a),0);
+    assert!(client.set_recovery_admin("team","alice",true).is_err());
+    admin.set_recovery_admin("team","alice",true).unwrap();
+    assert_eq!(count(&mut a),3);
+    assert_eq!(count(&mut b),0);
+    assert!(a.ok("recovery_members",json!({})).is_array());
+    assert!(client.password_members("other",None,None).is_err());
+    assert!(client.set_recovery_admin("team","bob",true).is_err());
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let join = || http.post(format!("{}/v1/join/password",d.url.trim_end_matches('/')))
+        .json(&json!({"project":"team","password":"test-only-password"}))
+        .send().unwrap().error_for_status().unwrap().json::<neochat::protocol::Invite>().unwrap();
+    let old = join();
+    let new = join();
+    let active = join();
+    let card = a.ok("tasks_create",json!({"channel":"team/general","title":"Verify handoff","assignee":old.actor}));
+    {
+        let db = neochat::storage::Connection::open(tmp.path().join("board.sqlite3")).unwrap();
+        db.execute("DELETE FROM password_members WHERE credential=?1",[active.id]).unwrap();
+        db.execute("UPDATE credentials SET expires=1 WHERE id=?1",[old.id]).unwrap();
+    }
+    let enroll = json!({"actors":[active.actor],"verified":true});
+    assert!(b.rpc("tools/call",json!({"name":"recovery_enroll","arguments":enroll}))["error"].is_object());
+    assert_eq!(a.ok("recovery_enroll",enroll)["renewable"],json!([active.actor]));
+    let members = a.ok("recovery_members",json!({}));
+    assert!(members.as_array().unwrap().iter().any(|m|m["actor"]==active.actor && m["renewable"]==true));
+    let restored = a.ok("recovery_restore",json!({"original":old.actor,"replacement":new.actor,"verified":true}));
+    assert_eq!(restored["restored"],old.actor);
+    let recovered = Client::new(&d.url,&new.token,None).unwrap();
+    assert_eq!(recovered.my_member().unwrap().actor,old.actor);
+    let mut worker = Peer::new(&d.url,&new.token,"worker");
+    worker.ok("tasks_claim",json!({"id":card["id"],"lease_secs":60}));
+    admin.set_recovery_admin("team","alice",false).unwrap();
+    assert_eq!(count(&mut a),0);
+    assert!(client.password_members("team",None,None).is_err());
+}
+
+#[test]
 fn daemon_grants_apply_to_stdio_tools() {
     use neochat::protocol::Grant;
     let tmp = tempfile::tempdir().unwrap();

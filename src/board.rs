@@ -90,6 +90,8 @@ impl Board {
             CREATE TABLE IF NOT EXISTS shared_invites(credential INTEGER PRIMARY KEY REFERENCES credentials(id));
             CREATE TABLE IF NOT EXISTS invite_members(credential INTEGER PRIMARY KEY REFERENCES credentials(id), invite INTEGER NOT NULL REFERENCES credentials(id));
             CREATE TABLE IF NOT EXISTS password_members(credential INTEGER PRIMARY KEY REFERENCES credentials(id));
+            CREATE TABLE IF NOT EXISTS recovery_admins(credential INTEGER PRIMARY KEY REFERENCES credentials(id), project TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS recovery_log(at INTEGER NOT NULL, project TEXT NOT NULL, operator TEXT NOT NULL, operation TEXT NOT NULL, subjects TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS task_blocks(message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, actor TEXT NOT NULL, reason TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS areas(board TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(board,name));
             CREATE TABLE IF NOT EXISTS sprints(id INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);

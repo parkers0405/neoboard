@@ -15,6 +15,21 @@ Run the wizard once for each new board. Enter the board name (used as its ID), e
 
 New and restored password memberships renew on use for 30 days. Keep existing profiles and invite files. Do not rejoin to fix an expired identity. Before upgrading, stop the daemon and back up the entire data directory, then restart the upgraded host with that same data.
 
+### Delegate membership recovery
+
+After upgrading both the server and MCP client, the host can delegate recovery for one board. Verify the active personal actor ID out of band. Restore the intended original identity first if necessary. Do not grant a replacement account that will be retired. The operator can restore other users' access, so grant only to a trusted person. The host alone can grant or revoke the role.
+
+```sh
+docker compose exec neochat neochat board-password grant-admin PROJECT ACTOR
+docker compose exec neochat neochat board-password revoke-admin PROJECT ACTOR
+```
+
+Refresh the MCP tool list after a grant. Only delegated connections see `recovery_members`, `recovery_enroll` and `recovery_restore`. No server admin token is needed by MCP. Confirm exact identities before approving mutations. Changes are recorded in `recovery_log`. Revocation takes effect on the next request. Only the host can restore an expired recovery admin.
+
+### Prevent existing password memberships from expiring
+
+Run `recovery_members` or `docker compose exec neochat neochat board-password members PROJECT`. For entries with `expired: false` and `renewable: false`, verify the actor IDs against the password join roster. Legacy records cannot distinguish a password member from a deliberately temporary credential by name alone. Never enroll temporary credentials. Use `recovery_enroll` with verified actor IDs or `docker compose exec neochat neochat board-password enroll PROJECT ACTOR1 ACTOR2 --verified-members`. List again to confirm `renewable: true`. Unknown or inactive IDs reject the whole batch. Members keep their existing logins and assignments, get at least 30 days from enrollment and renew on use. No rejoin is needed. Use restore separately for expired members.
+
 ### Recover an expired password membership
 
 Run these commands as host administrator. Replace PROJECT with the board slug. List candidates first and verify the original actor against existing assignments and the person over a trusted channel. Old password joins lack a source marker; never use a name alone or restore a deliberately expired credential. Only restore an original token if it is still privately held. If using a replacement, verify control of both identities and reassign any open work belonging to the duplicate first.

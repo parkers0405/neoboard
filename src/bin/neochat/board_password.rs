@@ -20,6 +20,16 @@ pub(super) enum BoardPassword {
     Disable { project: String },
     /// List password membership candidates without exposing credentials.
     Members { project: String },
+    /// Host only: grant membership recovery on this board to an active personal actor.
+    GrantAdmin { project: String, actor: String },
+    /// Host only: remove membership recovery access.
+    RevokeAdmin { project: String, actor: String },
+    /// Enable rolling expiry for verified active legacy password members.
+    Enroll {
+        project: String,
+        #[arg(required = true)] actors: Vec<String>,
+        #[arg(long, required = true)] verified_members: bool,
+    },
     /// Restore a verified expired member, optionally using their replacement login.
     Restore {
         project: String,
@@ -32,6 +42,18 @@ pub(super) enum BoardPassword {
 impl BoardPassword {
     pub(super) fn run(self, client: &Client, json: bool) -> Result<()> {
         let enabled = match self {
+            Self::GrantAdmin { project, actor } => {
+                client.set_recovery_admin(&project,&actor,true)?;
+                return print_json(&serde_json::json!({"recovery_admin":actor,"project":project}));
+            }
+            Self::RevokeAdmin { project, actor } => {
+                client.set_recovery_admin(&project,&actor,false)?;
+                return print_json(&serde_json::json!({"revoked":actor,"project":project}));
+            }
+            Self::Enroll { project, actors, verified_members } => {
+                if !verified_members { return Err("verify the members first".into()); }
+                return print_json(&client.enroll_password_members(&project, &actors)?);
+            }
             Self::Members { project } => return print_json(&client.password_members(&project, None, None)?),
             Self::Restore { project, original, replacement, verified_owner } => {
                 if !verified_owner { return Err("verify the member first".into()); }

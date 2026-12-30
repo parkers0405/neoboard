@@ -48,6 +48,8 @@ pub(super) fn routes() -> Router<Board> {
         .route("/v1/admin/init-board", post(init))
         .route("/v1/admin/board-password", post(set))
         .route("/v1/admin/password-members", post(recover))
+        .route("/v1/admin/recovery-role", post(set_role))
+        .route("/v1/me/recovery", axum::routing::get(my_role))
         .route("/v1/join/password", post(join))
 }
 
@@ -109,52 +111,127 @@ async fn set(State(board): State<Board>, request: Request) -> Result<StatusCode>
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Recovery { project: String, original: Option<String>, replacement: Option<String> }
+struct Recovery { project: String, original: Option<String>, replacement: Option<String>, enroll: Option<Vec<String>> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleChange { project: String, actor: String, grant: bool }
+
+async fn set_role(State(board): State<Board>, request: Request) -> Result<StatusCode> {
+    if digest(&bearer(request.headers())?) != board.admin_hash { return Err(unauthorized()); }
+    let RoleChange { project, actor, grant } = body(request).await?;
+    if !crate::valid_project(&project) { return Err(invalid("invalid project")); }
+    blocking(move || {
+        let mut db = board.lock()?;
+        let tx = db.transaction()?;
+        if grant {
+            let scope = serde_json::to_string(&[format!("{project}/*")])?;
+            let id: u64 = tx.query_row("SELECT id FROM credentials WHERE actor=?1 AND channels=?2 AND revoked=0
+                AND (expires IS NULL OR expires>?3) AND hash NOT LIKE 'restricted:%'
+                AND id NOT IN (SELECT credential FROM shared_invites)
+                AND id NOT IN (SELECT credential FROM credential_grants)", params![actor,scope,now()], |r| r.get(0)).optional()?
+                .ok_or_else(|| invalid("expected active personal board member"))?;
+            if !project_exists(&tx,&project)? { return Err(invalid("unknown board")); }
+            tx.execute("INSERT OR IGNORE INTO recovery_admins VALUES (?1,?2)",params![id,project])?;
+        } else {
+            tx.execute("DELETE FROM recovery_admins WHERE project=?1 AND credential IN (SELECT id FROM credentials WHERE actor=?2)",params![project,actor])?;
+        }
+        tx.execute("INSERT INTO recovery_log VALUES (?1,?2,'host',?3,?4)",params![now(),project,if grant {"grant"} else {"revoke"},actor])?;
+        tx.commit()?;
+        Ok(())
+    }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn delegated(db: &Connection, token: &str) -> Result<(String,String)> {
+    let who = Board::identity(db,token,None)?;
+    let project: String = db.query_row("SELECT project FROM recovery_admins WHERE credential=?1",[who.id],|r|r.get(0)).optional()?.ok_or_else(forbidden)?;
+    if who.channels != [format!("{project}/*")] { return Err(forbidden()); }
+    Ok((project,who.actor))
+}
+
+async fn my_role(State(board): State<Board>, headers: HeaderMap) -> Result<impl IntoResponse> {
+    let token = bearer(&headers)?;
+    let project = blocking(move || { let db=board.lock()?; Ok(delegated(&db,&token)?.0) }).await?;
+    Ok(([("cache-control", "no-store")], Json(project)))
+}
 
 async fn recover(State(board): State<Board>, request: Request) -> Result<impl IntoResponse> {
-    if digest(&bearer(request.headers())?) != board.admin_hash { return Err(unauthorized()); }
+    let token = bearer(request.headers())?;
     let input: Recovery = body(request).await?;
-    let result = blocking(move || board.recover_member(input)).await?;
+    let result = blocking(move || board.authorized_recovery(&token,input)).await?;
     Ok(([("cache-control", "no-store")], Json(result)))
 }
 
 impl Board {
+    #[cfg(test)]
     fn recover_member(&self, input: Recovery) -> Result<serde_json::Value> {
-        let Recovery { project, original, replacement } = input;
+        self.recovery_transaction(None,input)
+    }
+    fn authorized_recovery(&self, token: &str, input: Recovery) -> Result<serde_json::Value> {
+        self.recovery_transaction((digest(token)!=self.admin_hash).then_some(token),input)
+    }
+    fn recovery_transaction(&self, delegate: Option<&str>, input: Recovery) -> Result<serde_json::Value> {
+        let Recovery { project, original, replacement, enroll } = input;
         if !crate::valid_project(&project) { return Err(invalid("invalid project")); }
         let mut db = self.lock()?;
         let tx = db.transaction()?;
+        let operator = if let Some(token) = delegate {
+            let (scope,actor) = delegated(&tx,token)?;
+            if scope != project { return Err(forbidden()); }
+            actor
+        } else { "host".to_string() };
         if !project_exists(&tx, &project)? { return Err(invalid("unknown board")); }
         let scope = serde_json::to_string(&[format!("{project}/*")])?;
         let at = now();
         // Legacy password joins lack a source marker. Only an admin can confirm individual IDs.
-        let members = tx.prepare("SELECT c.id,c.actor,n.name,c.expires FROM credentials c
+        let members = tx.prepare("SELECT c.id,c.actor,n.name,c.expires,p.credential IS NOT NULL FROM credentials c
             LEFT JOIN actor_display_names n ON n.credential=c.id
+            LEFT JOIN password_members p ON p.credential=c.id
             WHERE c.channels=?1 AND c.revoked=0 AND c.expires IS NOT NULL
             AND c.actor GLOB 'guest-*' AND length(c.actor)=22 AND substr(c.actor,7) NOT GLOB '*[^0-9a-f]*'
             AND c.hash NOT LIKE 'restricted:%'
             AND c.id NOT IN (SELECT credential FROM shared_invites)
             AND c.id NOT IN (SELECT credential FROM invite_members)
             AND c.id NOT IN (SELECT credential FROM credential_grants) ORDER BY c.id")?
-            .query_map([scope], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,u64>(3)?)))?
+            .query_map([scope], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,u64>(3)?,r.get::<_,bool>(4)?)))?
             .collect::<std::result::Result<Vec<_>,_>>()?;
+        if let Some(actors) = enroll {
+            if actors.is_empty() || original.is_some() || replacement.is_some() {
+                return Err(invalid("supply only verified active members"));
+            }
+            for actor in &actors {
+                let member = members.iter().find(|m| m.1 == *actor && m.3 > at)
+                    .ok_or_else(|| invalid("unknown or inactive member; no memberships changed"))?;
+                if member.4 { continue; }
+                tx.execute("INSERT OR IGNORE INTO password_members(credential) VALUES (?1)", [member.0])?;
+                tx.execute("UPDATE credentials SET expires=MAX(expires,?1) WHERE id=?2", params![at+MEMBER_LIFETIME,member.0])?;
+            }
+            tx.execute("INSERT INTO recovery_log VALUES (?1,?2,?3,'enroll',?4)",params![at,project,operator,serde_json::to_string(&actors)?])?;
+            tx.commit()?;
+            return Ok(serde_json::json!({"renewable":actors}));
+        }
         let Some(actor) = original else {
             if replacement.is_some() { return Err(invalid("missing original actor")); }
-            return Ok(serde_json::Value::Array(members.iter().map(|(_,actor,name,expiry)|
-                serde_json::json!({"actor":actor,"name":name,"expired":*expiry<=at,"expires":expiry})).collect()));
+            return Ok(serde_json::Value::Array(members.iter().map(|(_,actor,name,expiry,renewable)|
+                serde_json::json!({"actor":actor,"name":name,"expired":*expiry<=at,"expires":expiry,"renewable":renewable})).collect()));
         };
-        let &(id,_,_,expiry) = members.iter().find(|m| m.1==actor).ok_or_else(|| invalid("original member unavailable"))?;
+        let &(id,_,_,expiry,_) = members.iter().find(|m| m.1==actor).ok_or_else(|| invalid("original member unavailable"))?;
         if expiry>at { return Err(conflict("original membership is still active")); }
+        let is_admin = |key:u64| tx.query_row("SELECT EXISTS(SELECT 1 FROM recovery_admins WHERE credential=?1)",[key],|r| r.get::<_,bool>(0));
+        if delegate.is_some() && is_admin(id)? { return Err(forbidden()); }
         if let Some(ref new_actor) = replacement {
-            let &(new_id,_,_,_) = members.iter().find(|m| m.1==*new_actor && m.0>id && m.3>at)
+            let &(new_id,_,_,_,_) = members.iter().find(|m| m.1==*new_actor && m.0>id && m.3>at)
                 .ok_or_else(|| invalid("expected newer active password member on the same board"))?;
             // Move only the verified replacement login. Both actor records remain for history.
+            if is_admin(new_id)? { return Err(conflict("revoke the replacement recovery role first")); }
             let hash: String = tx.query_row("SELECT hash FROM credentials WHERE id=?1",[new_id],|r| r.get(0))?;
             tx.execute("UPDATE credentials SET revoked=1,hash=?1 WHERE id=?2",params![digest(&random_token()),new_id])?;
             tx.execute("UPDATE credentials SET hash=?1 WHERE id=?2",params![hash,id])?;
         }
         tx.execute("INSERT OR IGNORE INTO password_members(credential) VALUES (?1)",[id])?;
         tx.execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![at+MEMBER_LIFETIME,id])?;
+        tx.execute("INSERT INTO recovery_log VALUES (?1,?2,?3,'restore',?4)",params![at,project,operator,serde_json::to_string(&(&actor,&replacement))?])?;
         tx.commit()?;
         Ok(serde_json::json!({"restored":actor,"retired":replacement}))
     }
@@ -278,7 +355,7 @@ mod tests {
         let new = board.password_join(attempt("team")).unwrap();
         let outside = board.password_join(attempt("outside")).unwrap();
         let id = board.action(&host,None,None,Action::Post { channel:"team/general".into(),text:"original card".into(),labels:Default::default(),task:true,needs:vec![],assignee:Some(old.actor.clone()) }).unwrap().id.unwrap();
-        let restore = |replacement| board.recover_member(Recovery {project:"team".into(),original:Some(old.actor.clone()),replacement});
+        let restore = |replacement| board.recover_member(Recovery {project:"team".into(),original:Some(old.actor.clone()),replacement,enroll:None});
         let expire = || board.lock().unwrap().execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![now()-1,old.id]).unwrap();
         assert!(restore(None).is_err());
         board.lock().unwrap().execute("DELETE FROM password_members",[]).unwrap();
@@ -297,6 +374,40 @@ mod tests {
         drop(db);
         expire();
         assert!(restore(None).is_err());
+    }
+
+    #[test]
+    fn active_legacy_members_keep_their_logins_and_renew_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let host = random_token();
+        let admin = random_token();
+        let board = Board::open(&path, &host, &admin).unwrap();
+        let attempt = || Attempt { project:"team".into(), password:"test-only-password".into() };
+        board.init_board(attempt()).unwrap();
+        let first = board.password_join(attempt()).unwrap();
+        let second = board.password_join(attempt()).unwrap();
+        let expired = board.password_join(attempt()).unwrap();
+        let request = |enroll| Recovery {project:"team".into(),original:None,replacement:None,enroll};
+        {
+            let db = board.lock().unwrap();
+            db.execute("DELETE FROM password_members",[]).unwrap();
+            db.execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![now()-1,expired.id]).unwrap();
+        }
+        assert!(board.recover_member(request(Some(vec![first.actor.clone(), expired.actor]))).is_err());
+        assert_eq!(board.recover_member(request(None)).unwrap()[0]["renewable"], false);
+        board.recover_member(request(Some(vec![first.actor.clone(),second.actor.clone()]))).unwrap();
+        drop(board);
+        let board = Board::open(&path,&host,&admin).unwrap();
+        for member in [first,second] {
+            let db = board.lock().unwrap();
+            db.execute("UPDATE credentials SET expires=?1 WHERE id=?2",params![now()+60,member.id]).unwrap();
+            let expected = now()+MEMBER_LIFETIME;
+            assert_eq!(Board::identity(&db,&member.token,None).unwrap().actor,member.actor);
+            let expiry: u64 = db.query_row("SELECT expires FROM credentials WHERE id=?1",[member.id],|r|r.get(0)).unwrap();
+            assert!(expiry>=expected);
+        }
+        assert!(board.snapshot(&expired.token).is_err());
     }
 
     #[test]

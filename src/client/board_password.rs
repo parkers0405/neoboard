@@ -33,6 +33,19 @@ fn send_password(request: blocking::RequestBuilder) -> Result<blocking::Response
 }
 
 impl Client {
+    pub fn set_recovery_admin(&self, project: &str, actor: &str, grant: bool) -> Result<(), ClientError> {
+        self.send(self.http.post(self.url("v1/admin/recovery-role")).json(&serde_json::json!({"project":project,"actor":actor,"grant":grant})))?;
+        Ok(())
+    }
+
+    pub fn recovery_project(&self) -> Result<String, ClientError> {
+        self.request(self.http.get(self.url("v1/me/recovery")).timeout(Duration::from_secs(2)))
+    }
+
+    pub fn enroll_password_members(&self, project: &str, actors: &[String]) -> Result<serde_json::Value, ClientError> {
+        self.request(self.http.post(self.url("v1/admin/password-members")).json(&serde_json::json!({"project":project,"enroll":actors})))
+    }
+
     pub fn password_members(&self, project: &str, original: Option<String>, replacement: Option<String>) -> Result<serde_json::Value, ClientError> {
         self.request(self.http.post(self.url("v1/admin/password-members")).json(&serde_json::json!({
             "project":project, "original":original, "replacement":replacement

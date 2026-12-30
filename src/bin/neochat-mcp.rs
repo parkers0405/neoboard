@@ -174,11 +174,11 @@ fn dispatch(connections: &mut Connections, r: Value, initialized: &mut bool) -> 
         }
         "ping" => json!({}),
         _ if !*initialized => return Some(error(id, -32002, "initialize first")),
-        "tools/list" => json!({"tools": tools(connections)}),
+        "tools/list" => json!({"tools": tools(connections,true)}),
         "tools/call" => {
             let p = &r["params"];
             let Some(name) = p["name"].as_str() else { return Some(error(id, -32602, "tool name required")); };
-            let Some(tool) = tools(connections).into_iter().find(|t| t["name"] == name) else {
+            let Some(tool) = tools(connections,name.starts_with("recovery_")).into_iter().find(|t| t["name"] == name) else {
                 return Some(error(id, -32602, "unknown tool"));
             };
             let mut arguments = p.get("arguments").cloned().unwrap_or(json!({}));
@@ -233,7 +233,7 @@ fn dispatch(connections: &mut Connections, r: Value, initialized: &mut bool) -> 
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn tools(connections: &Connections) -> Vec<Value> {
+fn tools(connections: &Connections, check_recovery: bool) -> Vec<Value> {
     let channel = json!({"type":"string","minLength":1,"maxLength":128});
     let text = json!({"type":"string","minLength":1,"maxLength":16384});
     let title = json!({"type":"string","minLength":1,"maxLength":TITLE_LIMIT,"description":"Short, nonblank single-line task title."});
@@ -281,6 +281,30 @@ fn tools(connections: &Connections) -> Vec<Value> {
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}));
     }
+    if check_recovery {
+        let board_ids = match connections {
+            Connections::Single(c) if c.recovery_project().is_ok() => None,
+            Connections::Single(_) => return tools,
+            Connections::Registry(boards) => {
+                let ids: Vec<_> = boards.iter().filter_map(|(id,(_,c))| c.recovery_project().ok().map(|_|id)).collect();
+                if ids.is_empty() { return tools; }
+                Some(ids)
+            }
+        };
+        let actor = json!({"type":"string","minLength":1,"maxLength":80});
+        let verified = json!({"type":"boolean","enum":[true]});
+        for (name,description,mut fields,mut required) in [
+            ("recovery_members","List candidate memberships and renewal status. Names are not proof of ownership.",json!({}),vec![]),
+            ("recovery_enroll","Enable renewal for verified active password members. Requires explicit approval of the actor IDs.",json!({"actors":{"type":"array","items":actor,"maxItems":100},"verified":verified}),vec!["actors","verified"]),
+            ("recovery_restore","Restore a verified expired actor. Optional replacement moves a newer login and retires its duplicate ID. Confirm ownership and obtain explicit approval first.",json!({"original":actor,"replacement":actor,"verified":verified}),vec!["original","verified"]),
+        ] {
+            if let Some(ids) = &board_ids {
+                fields["board_id"] = json!({"type":"string","enum":ids});
+                required.push("board_id");
+            }
+            tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":fields,"required":required,"additionalProperties":false}}));
+        }
+    }
     tools
 }
 
@@ -315,6 +339,19 @@ fn call(c: &Client, name: &str, a: &Value) -> Result<Value, &'static str> {
     let n = |key: &str, default| a[key].as_u64().unwrap_or(default);
     let string = |key: &str| a[key].as_str().unwrap_or("").to_owned();
     let optional_string = |key: &str| a[key].as_str().map(str::to_owned);
+    if name.starts_with("recovery_") {
+        let project = c.recovery_project().map_err(upstream_error)?;
+        let result = match name {
+            "recovery_members" => c.password_members(&project,None,None),
+            "recovery_restore" => c.password_members(&project,Some(string("original")),optional_string("replacement")),
+            "recovery_enroll" => {
+                let actors: Vec<String> = serde_json::from_value(a["actors"].clone()).map_err(|_| "invalid_action")?;
+                c.enroll_password_members(&project,&actors)
+            }
+            _ => return Err("invalid_action"),
+        };
+        return result.map_err(upstream_error);
+    }
     let limit = n("limit", 50) as usize;
     let mut directories = BTreeMap::new();
     let mut byline = |m:&mut Value| {

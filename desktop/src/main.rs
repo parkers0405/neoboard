@@ -488,6 +488,7 @@ impl App {
         self.task_labels = edit("");
         self.task_file = None;
         self.editing_task = None;
+        self.pick_assignee = false;
         self.assignee = edit("");
         self.needs = edit("");
     }
@@ -536,6 +537,14 @@ impl App {
 
     fn create_task(&mut self) {
         if self.pending { return; }
+        if self.pick_assignee {
+            if let Some(id) = self.editing_task {
+                let assignee = (!self.assignee.text.is_empty()).then(|| self.assignee.text.clone());
+                self.send_action(Action::Assign { id, assignee }, None, None);
+                self.creating_task = self.pending;
+            }
+            return;
+        }
         let title = self.task_title.text.trim();
         if title.is_empty() || title.chars().any(char::is_control) {
             self.error = Some("Enter a single-line task title.".into());

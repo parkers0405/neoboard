@@ -68,6 +68,7 @@ impl App {
         if self.removal.as_ref().is_some_and(|r| r.sending) { return; }
         self.removal = None;
         self.share.password = Panel::Closed;
+        self.pick_assignee = false;
         self.dialog = None;
     }
 }

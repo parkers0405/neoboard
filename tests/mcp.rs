@@ -171,7 +171,12 @@ fn private_callbacks_survive_delegation_and_replay_over_stdio() {
     assert_eq!(item["cursor"], reply["cursor"]);
     let mark = json!({"id":first["id"],"read":true});
     let cancel = json!({"id":completed["id"]});
-    assert_eq!(w.ok("inbox_list", json!({}))["items"], json!([]));
+    let own = w.ok("inbox_list", json!({}));
+    let items = own["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "assigned");
+    assert_eq!(items[0]["thread"], *id);
+    assert_eq!(items[0]["actor"], "parent");
     assert_eq!(w.ok("callbacks_list", json!({}))["callbacks"], json!([]));
     assert_eq!(code(w.tool("inbox_set_read", mark.clone())), "not_found");
     assert_eq!(code(w.tool("callbacks_cancel", cancel.clone())), "not_found");

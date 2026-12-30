@@ -13,6 +13,8 @@ Run the wizard once for each new board. Enter the board name (used as its ID), e
 
 ## Manage board passwords
 
+New password memberships renew on use for 30 days, at most once per day. Older password credentials lack a membership marker and cannot safely be distinguished from fixed-term credentials. Rejoin once after upgrading the host to get a renewable credential. Rejoining creates a new identity; check assignments and reconnect the board in your agent setup. Expired or revoked credentials are not reactivated.
+
 Password enrollment is disabled until an administrator sets a password for an existing board. Upgrade the host daemon as well as the desktop clients before using this flow. On the Docker host, run the following from the Compose directory (replace `dev` with your actual board ID):
 
 ```sh

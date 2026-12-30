@@ -123,7 +123,7 @@ fn edit_task_is_atomic_and_rejects_dependency_cycles() {
 }
 
 #[test]
-fn assignment_validates_live_scoped_identity_and_prevents_stealing() {
+fn channel_members_can_reassign_without_inheriting_a_lease() {
     let f=Fixture::new(); let id=f.post("project/tasks",vec![]);
     let worker=f.invite("worker",&["project/*"]); let peer=f.invite("peer",&["project/tasks"]);
     let outside=f.invite("outside",&["other/*"]); let revoked=f.invite("revoked",&[]);
@@ -140,14 +140,11 @@ fn assignment_validates_live_scoped_identity_and_prevents_stealing() {
     let open=f.act(&f.token,Action::Post { channel:"project/tasks".into(),text:"open queue".into(),labels:BTreeMap::new(),task:true,needs:vec![],assignee:Some(String::new()) }).id.unwrap();
     assert_eq!(f.task(open).assignee,None);
     f.denied(&outside.token,Action::Assign { id,assignee:None },StatusCode::NOT_FOUND);
-    f.denied(&peer.token,Action::Assign { id,assignee:Some("peer".into()) },StatusCode::FORBIDDEN);
-    f.act(&f.token,Action::Assign { id,assignee:Some("worker".into()) });
+    f.act(&peer.token,Action::Assign { id,assignee:Some("worker".into()) });
     f.denied(&peer.token,Action::Claim { id,lease_secs:60 },StatusCode::FORBIDDEN);
     f.act(&worker.token,Action::Claim { id,lease_secs:60 });
-    for action in [Action::Assign { id,assignee:Some("peer".into()) },Action::Block { id,text:"stop".into() }] {
-        f.denied(&f.token,action,StatusCode::CONFLICT);
-    }
-    f.act(&worker.token,Action::Assign { id,assignee:Some("peer".into()) });
+    f.denied(&f.token,Action::Block { id,text:"stop".into() },StatusCode::CONFLICT);
+    f.act(&peer.token,Action::Assign { id,assignee:Some("peer".into()) });
     let t=f.task(id); assert_eq!(t.state,TaskState::Ready); assert_eq!(t.owner,None); assert_eq!(t.expires_at,None);
     f.denied(&worker.token,Action::Renew { id,lease_secs:60 },StatusCode::CONFLICT);
     f.act(&peer.token,Action::Claim { id,lease_secs:60 });
@@ -205,11 +202,12 @@ fn block_authority_lease_release_terminal_and_validation() {
     f.act(&worker.token,Action::Claim { id,lease_secs:60 });
     f.act(&worker.token,Action::Block { id,text:"again".into() });
     f.act(&f.token,Action::Unblock { id });
-    // Deterministic expiry: maintenance must remove lease authority before assignment.
+    // Expiry removes lease authority, but channel members can still assign.
     f.act(&worker.token,Action::Claim { id,lease_secs:60 });
     let db=neochat::storage::Connection::open(f.dir.path().join("board.db")).unwrap();
     db.execute("UPDATE messages SET body=json_set(body,'$.task.expires_at',0) WHERE id=?1",[id]).unwrap();
-    f.denied(&worker.token,Action::Assign { id,assignee:None },StatusCode::FORBIDDEN);
+    f.denied(&worker.token,Action::Block { id,text:"stop".into() },StatusCode::FORBIDDEN);
+    f.act(&worker.token,Action::Assign { id,assignee:None });
     f.act(&f.token,Action::Assign { id,assignee:Some("peer".into()) });
     f.act(&peer.token,Action::Claim { id,lease_secs:60 }); f.act(&peer.token,Action::Complete { id,text:String::new() });
     let failed=f.post("general",vec![]); f.act(&f.token,Action::Claim { id:failed,lease_secs:60 }); f.act(&f.token,Action::Fail { id:failed,text:String::new() });
@@ -226,7 +224,7 @@ fn assignment_replay_idempotency_and_profile_cannot_impersonate_creator() {
     let f=Fixture::new(); let worker=f.invite("worker",&["general"]); let peer=f.invite("peer",&["general"]);
     let id=f.board.action(&worker.token,Some("planner"),None,Action::Post { channel:"general".into(),text:"task".into(),labels:BTreeMap::new(),task:true,needs:vec![],assignee:None }).unwrap().id.unwrap();
     let before=f.board.snapshot(&f.token).unwrap();
-    assert_eq!(f.board.action(&peer.token,Some("worker"),None,Action::Assign { id,assignee:Some("peer".into()) }).unwrap_err().0,StatusCode::FORBIDDEN);
+    assert_eq!(f.board.action(&peer.token,Some("worker"),None,Action::EditTask { id,text:"changed".into(),labels:BTreeMap::new(),needs:vec![],assignee:Some("peer".into()) }).unwrap_err().0,StatusCode::FORBIDDEN);
     assert_eq!(f.board.snapshot(&f.token).unwrap(),before);
     let action=Action::Assign { id,assignee:Some("peer".into()) };
     let result=f.board.action(&worker.token,Some("executor"),Some("assign-once"),action.clone()).unwrap();

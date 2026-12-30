@@ -677,7 +677,16 @@ fn thread(app: &App, root: &Message,width:f32,height:f32) -> El {
             else {actions=actions.child(primary("Complete task").on_press(move|a:&mut App|{let text=a.reply.text.clone();a.dispatch(Action::Complete{id,text:text.clone()},Some((Some(id),text)));}));}
         }
         if active && (creator||mine){actions=actions.child(button("More actions",move|a|a.task_menu=if a.task_menu==Some(id){None}else{Some(id)}).key("task-more-actions").radius(7.).border(1.,gray(52)));}
-        if global||claim||mine||(active&&creator){details=details.child(actions);}
+        if active && !global {
+            actions=actions.child(button("Reassign",move |a| {
+                if a.pending { return; }
+                a.open_task_editor(id);
+                if a.dialog == Some(Dialog::NewTask) {
+                    a.pick_assignee = true;
+                }
+            }).key("reassign-task"));
+        }
+        if global || active {details=details.child(actions);}
         if active && app.task_menu==Some(id) && (mine||creator){
             let mut menu=col().w_full().padding(6.).radius(7.).border(1.,gray(52));
             if mine || (creator && holder.is_none()) {

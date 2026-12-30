@@ -203,6 +203,7 @@ impl Board {
             params![project, verified.salt, verified.key], |r| r.get(0))?;
         if !current || !project_exists(&tx, project)? { return Err(denied()); }
         let member = Self::personal_credential(&tx, vec![format!("{project}/*")])?;
+        tx.execute("INSERT INTO password_members(credential) VALUES (?1)", [member.id])?;
         tx.commit()?;
         Ok(member)
     }
@@ -211,6 +212,28 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_members_renew_on_use_but_not_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let host = random_token();
+        let admin = random_token();
+        let board = Board::open(&path, &host, &admin).unwrap();
+        let attempt = || Attempt { project: "team".into(), password: "test-only-membership".into() };
+        board.init_board(attempt()).unwrap();
+        let member = board.password_join(attempt()).unwrap();
+        drop(board);
+        let board = Board::open(&path, &host, &admin).unwrap();
+        let set_expiry = |at: u64| board.lock().unwrap().execute("UPDATE credentials SET expires=?1 WHERE id=?2", params![at, member.id]).unwrap();
+        set_expiry(now() + 60);
+        let expected = now() + MEMBER_LIFETIME;
+        board.snapshot(&member.token).unwrap();
+        let expires: u64 = board.lock().unwrap().query_row("SELECT expires FROM credentials WHERE id=?1", [member.id], |r| r.get(0)).unwrap();
+        assert!(expires >= expected);
+        set_expiry(now() - 1);
+        assert!(board.snapshot(&member.token).is_err());
+    }
 
     #[test]
     fn init_verifier_conflict_rolls_back_channel_and_event() {

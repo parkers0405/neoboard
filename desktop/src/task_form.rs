@@ -19,6 +19,13 @@ fn channel_name(ch: &str) -> String { format!("#{}", ch.split_once('/').map_or(c
 
 pub(super) fn properties(app: &App, panel: El) -> El {
     if app.creating_task { return panel.child(muted("Saving task…")); }
+    if app.pick_assignee {
+        let who = if app.assignee.text.is_empty() { "Unassigned" } else { app.actor_label(&app.assignee.text) };
+        if app.details_picker == Some("choose-assignee") { chooser(app, "choose-assignee"); }
+        return panel.child(label(app.task_title.text.clone()).wrap())
+            .child(selector(app,"Assignee","choose-assignee",who.into()))
+            .child(muted("Changing the assignee releases any current claim. The new assignee must claim the task.").wrap());
+    }
     let mut p = panel.child(label("Title"))
         .child(form_input(&app.task_title,"task-title","Short task title").on_edit(|a: &mut App| &mut a.task_title))
         .child(muted("Description · optional"))

@@ -89,6 +89,7 @@ impl Board {
             CREATE TABLE IF NOT EXISTS credential_grants(credential INTEGER PRIMARY KEY REFERENCES credentials(id), grants TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS shared_invites(credential INTEGER PRIMARY KEY REFERENCES credentials(id));
             CREATE TABLE IF NOT EXISTS invite_members(credential INTEGER PRIMARY KEY REFERENCES credentials(id), invite INTEGER NOT NULL REFERENCES credentials(id));
+            CREATE TABLE IF NOT EXISTS password_members(credential INTEGER PRIMARY KEY REFERENCES credentials(id));
             CREATE TABLE IF NOT EXISTS task_blocks(message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, actor TEXT NOT NULL, reason TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS areas(board TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(board,name));
             CREATE TABLE IF NOT EXISTS sprints(id INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
@@ -132,7 +133,9 @@ impl Board {
         let (id,actor,channels,stored_hash,expires): (u64,String,String,String,Option<u64>) = row.ok_or_else(unauthorized)?;
         // Using a membership renews it, at most once a day, so only an abandoned one lapses.
         if expires.is_some_and(|at| at < now() + MEMBER_LIFETIME - 86_400) {
-            db.execute("UPDATE credentials SET expires=?1 WHERE id=?2 AND id IN (SELECT credential FROM invite_members)", params![now() + MEMBER_LIFETIME, id])?;
+            db.execute("UPDATE credentials SET expires=?1 WHERE id=?2 AND revoked=0 AND expires>?3 AND
+                (EXISTS(SELECT 1 FROM invite_members WHERE credential=?2) OR EXISTS(SELECT 1 FROM password_members WHERE credential=?2))",
+                params![now() + MEMBER_LIFETIME, id, now()])?;
         }
         if stored_hash != hash {
             let json: String = db.query_row("SELECT grants FROM credential_grants WHERE credential=?1", [id], |r| r.get(0))?;
@@ -937,7 +940,8 @@ fn apply(tx: &Transaction<'_>, who: &Identity, author: &str, sender: Option<&str
             Ok(Some(id))
         }
         Assign { id,assignee } => {
-            let mut m=message(tx,id,who)?; require_task_manager(tx,&m,who)?;
+            let mut m=message(tx,id,who)?;
+            mutable_task(&m)?;
             if is_global(tx,id)? { return Err(invalid("global tasks cannot be assigned")); }
             if let Some(a)=&assignee { validate_assignee(tx,a,&m.channel)?; }
             let t=m.task.as_mut().unwrap();
